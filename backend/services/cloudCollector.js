@@ -139,6 +139,7 @@ function buildRecommendations(resources) {
   for (const r of resources) {
     if (r.status === 'idle') {
       const monthlySavings = Math.round(r.dailyCost * 30 * 0.65);
+      if (monthlySavings <= 0) continue; // nothing to save (e.g. stopped instance)
       recs.push({
         id: `rec-${r.id}`,
         provider: r.provider,
@@ -160,14 +161,16 @@ export async function collectAndNormalizeCloudData() {
   const useMock = process.env.USE_MOCK_CLOUD !== 'false';
 
   // ---- AWS: Try real CloudWatch first, fallback to mock ----
-  let awsResources = [];
+  // fetchAwsResources() returns null on failure (-> mock) and [] for an account with
+  // no instances (-> show that truthfully instead of padding with fake instances).
+  let awsResources;
   if (!useMock) {
     const realAws = await fetchAwsResources();
-    if (realAws && realAws.length > 0) {
+    if (realAws) {
       awsResources = realAws; // Already normalized by awsService
       console.log(`[Collector] Using REAL AWS data: ${awsResources.length} instances`);
     } else {
-      console.log('[Collector] No real AWS instances found, using mock AWS data.');
+      console.log('[Collector] AWS unavailable, using mock AWS data.');
       awsResources = getRawAwsPayloads().map((item) => normalizeCloudPayload('AWS', item));
     }
   } else {

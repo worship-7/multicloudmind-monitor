@@ -32,7 +32,8 @@ export async function connectDatabase() {
   const mongoUri = process.env.MONGO_URI?.trim();
   if (mongoUri) {
     try {
-      await mongoose.connect(mongoUri);
+      // Fail fast (default is 30s) so a bad URI doesn't stall startup / health checks.
+      await mongoose.connect(mongoUri, { serverSelectionTimeoutMS: 5000 });
       dbMode = 'mongodb';
       console.log('[DB] Connected to MongoDB successfully.');
       return dbMode;

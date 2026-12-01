@@ -36,11 +36,45 @@ function filterProvider(items, provider) {
   return items.filter((item) => item.provider === provider);
 }
 
+/** Drops Mongo internals (_id, __v, timestamps) so every DB mode returns the same shape. */
+function stripMongoFields(docs) {
+  return docs.map(({ _id, __v, createdAt, updatedAt, ...rest }) => rest);
+}
+
+/** Upserts `docs` into a Mongo model in one round trip and removes docs no longer present. */
+async function syncMongo(Model, docs) {
+  const ids = docs.map((d) => d.id);
+  if (docs.length > 0) {
+    await Model.bulkWrite(
+      docs.map((doc) => ({
+        updateOne: { filter: { id: doc.id }, update: { $set: doc }, upsert: true },
+      }))
+    );
+  }
+  await Model.deleteMany({ id: { $nin: ids } });
+}
+
+/** Removes Supabase rows whose id is not in `ids` (resources that no longer exist). */
+async function pruneSupabase(supabase, table, ids) {
+  let query = supabase.from(table).delete();
+  if (ids.length === 0) {
+    query = query.not('id', 'is', null);
+  } else {
+    const list = ids.map((id) => `"${String(id).replace(/"/g, '\\"')}"`).join(',');
+    query = query.not('id', 'in', `(${list})`);
+  }
+  const { error } = await query;
+  if (error) console.error(`[Supabase] Failed to prune ${table}:`, error.message);
+}
+
 export async function saveResources(normalizedResources) {
   const mode = getDatabaseMode();
+  // Always keep the in-memory copy current: it is the fallback when a DB read fails.
+  memoryStore.resources = normalizedResources;
 
   if (mode === 'supabase') {
     const supabase = getSupabaseClient();
+    const now = new Date().toISOString();
     const rows = normalizedResources.map((r) => ({
       id: r.id,
       name: r.name,
@@ -51,54 +85,61 @@ export async function saveResources(normalizedResources) {
       memory: r.memory,
       daily_cost: r.dailyCost,
       status: r.status,
-      updated_at: new Date().toISOString(),
+      updated_at: now,
     }));
-    const { error } = await supabase.from('cloud_resources').upsert(rows, { onConflict: 'id' });
-    if (error) console.error('[Supabase] Failed to upsert cloud_resources:', error.message);
+    if (rows.length > 0) {
+      const { error } = await supabase.from('cloud_resources').upsert(rows, { onConflict: 'id' });
+      if (error) {
+        console.error('[Supabase] Failed to upsert cloud_resources:', error.message);
+        return;
+      }
+    }
+    await pruneSupabase(
+      supabase,
+      'cloud_resources',
+      rows.map((r) => r.id)
+    );
     return;
   }
 
   if (mode === 'mongodb') {
-    for (const resource of normalizedResources) {
-      await CloudResource.findOneAndUpdate({ id: resource.id }, resource, {
-        upsert: true,
-        new: true,
-      });
-    }
-    return;
+    await syncMongo(CloudResource, normalizedResources);
   }
-
-  memoryStore.resources = normalizedResources;
 }
 
 export async function saveAnomalies(anomalies) {
   const mode = getDatabaseMode();
+  memoryStore.anomalies = anomalies;
 
   if (mode === 'supabase') {
     const supabase = getSupabaseClient();
-    const { error } = await supabase.from('anomaly_alerts').upsert(anomalies, { onConflict: 'id' });
-    if (error) console.error('[Supabase] Failed to upsert anomaly_alerts:', error.message);
+    if (anomalies.length > 0) {
+      const { error } = await supabase.from('anomaly_alerts').upsert(anomalies, { onConflict: 'id' });
+      if (error) {
+        console.error('[Supabase] Failed to upsert anomaly_alerts:', error.message);
+        return;
+      }
+    }
+    await pruneSupabase(
+      supabase,
+      'anomaly_alerts',
+      anomalies.map((a) => a.id)
+    );
     return;
   }
 
   if (mode === 'mongodb') {
-    for (const alert of anomalies) {
-      await AnomalyAlert.findOneAndUpdate({ id: alert.id }, alert, {
-        upsert: true,
-        new: true,
-      });
-    }
-    return;
+    await syncMongo(AnomalyAlert, anomalies);
   }
-
-  memoryStore.anomalies = anomalies;
 }
 
 export async function saveRecommendations(recommendations) {
   const mode = getDatabaseMode();
+  memoryStore.recommendations = recommendations;
 
   if (mode === 'supabase') {
     const supabase = getSupabaseClient();
+    const now = new Date().toISOString();
     const rows = recommendations.map((rec) => ({
       id: rec.id,
       provider: rec.provider,
@@ -107,24 +148,27 @@ export async function saveRecommendations(recommendations) {
       action: rec.action,
       monthly_savings: rec.monthlySavings,
       impact: rec.impact,
-      updated_at: new Date().toISOString(),
+      updated_at: now,
     }));
-    const { error } = await supabase.from('cost_recommendations').upsert(rows, { onConflict: 'id' });
-    if (error) console.error('[Supabase] Failed to upsert cost_recommendations:', error.message);
+    if (rows.length > 0) {
+      const { error } = await supabase.from('cost_recommendations').upsert(rows, { onConflict: 'id' });
+      if (error) {
+        console.error('[Supabase] Failed to upsert cost_recommendations:', error.message);
+        return;
+      }
+    }
+    // Recommendations go stale as soon as a resource stops being idle -> prune them.
+    await pruneSupabase(
+      supabase,
+      'cost_recommendations',
+      rows.map((r) => r.id)
+    );
     return;
   }
 
   if (mode === 'mongodb') {
-    for (const rec of recommendations) {
-      await CostRecommendation.findOneAndUpdate({ id: rec.id }, rec, {
-        upsert: true,
-        new: true,
-      });
-    }
-    return;
+    await syncMongo(CostRecommendation, recommendations);
   }
-
-  memoryStore.recommendations = recommendations;
 }
 
 export async function getResources(provider = 'ALL') {
@@ -132,7 +176,7 @@ export async function getResources(provider = 'ALL') {
 
   if (mode === 'supabase') {
     const supabase = getSupabaseClient();
-    let query = supabase.from('cloud_resources').select('*').order('provider');
+    let query = supabase.from('cloud_resources').select('*').order('provider').order('name');
     if (provider && provider !== 'ALL') {
       query = query.eq('provider', provider);
     }
@@ -156,7 +200,7 @@ export async function getResources(provider = 'ALL') {
 
   if (mode === 'mongodb') {
     const query = provider && provider !== 'ALL' ? { provider } : {};
-    return CloudResource.find(query).lean();
+    return stripMongoFields(await CloudResource.find(query).sort({ provider: 1, name: 1 }).lean());
   }
 
   return filterProvider(memoryStore.resources, provider);
@@ -167,7 +211,7 @@ export async function getAnomalies(provider = 'ALL') {
 
   if (mode === 'supabase') {
     const supabase = getSupabaseClient();
-    let query = supabase.from('anomaly_alerts').select('*');
+    let query = supabase.from('anomaly_alerts').select('*').order('id');
     if (provider && provider !== 'ALL') {
       query = query.eq('provider', provider);
     }
@@ -176,12 +220,12 @@ export async function getAnomalies(provider = 'ALL') {
       console.error('[Supabase] Read error anomaly_alerts:', error.message);
       return filterProvider(memoryStore.anomalies, provider);
     }
-    return data;
+    return data.map(({ created_at, ...rest }) => rest);
   }
 
   if (mode === 'mongodb') {
     const query = provider && provider !== 'ALL' ? { provider } : {};
-    return AnomalyAlert.find(query).lean();
+    return stripMongoFields(await AnomalyAlert.find(query).sort({ id: 1 }).lean());
   }
 
   return filterProvider(memoryStore.anomalies, provider);
@@ -192,7 +236,7 @@ export async function getRecommendations(provider = 'ALL') {
 
   if (mode === 'supabase') {
     const supabase = getSupabaseClient();
-    let query = supabase.from('cost_recommendations').select('*');
+    let query = supabase.from('cost_recommendations').select('*').order('monthly_savings', { ascending: false });
     if (provider && provider !== 'ALL') {
       query = query.eq('provider', provider);
     }
@@ -214,7 +258,7 @@ export async function getRecommendations(provider = 'ALL') {
 
   if (mode === 'mongodb') {
     const query = provider && provider !== 'ALL' ? { provider } : {};
-    return CostRecommendation.find(query).lean();
+    return stripMongoFields(await CostRecommendation.find(query).sort({ monthlySavings: -1 }).lean());
   }
 
   return filterProvider(memoryStore.recommendations, provider);
