@@ -10,11 +10,13 @@ services:
     healthCheckPath: /api/health
     envVars:
       - key: PORT
-        value: 5000
+        value: "5000"
       - key: FRONTEND_URL
         value: "*"
       - key: USE_MOCK_CLOUD
         value: "false"
+      - key: COLLECT_INTERVAL_SECONDS
+        value: "300"
       - key: AWS_REGION
         value: ap-southeast-2
       - key: SUPABASE_URL

@@ -4,20 +4,21 @@
   "description": "Backend API and Multi-Cloud Data Normalizer for MultiCloudMind Monitor",
   "main": "server.js",
   "type": "module",
+  "engines": {
+    "node": ">=18"
+  },
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js"
   },
   "dependencies": {
     "@aws-sdk/client-cloudwatch": "^3.1181.0",
-    "@aws-sdk/client-cost-explorer": "^3.1181.0",
     "@aws-sdk/client-ec2": "^3.1181.0",
     "@supabase/supabase-js": "^2.120.0",
     "axios": "^1.7.9",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
-    "mongoose": "^8.9.5",
-    "node-cron": "^3.0.3"
+    "mongoose": "^8.9.5"
   }
 }

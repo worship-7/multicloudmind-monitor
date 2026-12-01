@@ -4,78 +4,113 @@ import {
 } from '@aws-sdk/client-cloudwatch';
 import { DescribeInstancesCommand, EC2Client } from '@aws-sdk/client-ec2';
 
-const region = process.env.AWS_REGION || 'ap-southeast-2';
+const HOURLY_RATES = {
+  't2.micro': 0.014,
+  't2.small': 0.028,
+  't2.medium': 0.056,
+  't3.micro': 0.012,
+  't3.small': 0.026,
+  't3.medium': 0.052,
+  't3.large': 0.104,
+};
 
-const ec2Client = new EC2Client({ region });
-const cwClient = new CloudWatchClient({ region });
+let cachedRegion = null;
+let ec2Client = null;
+let cwClient = null;
 
-async function getInstanceMetric(instanceId, metricName, namespace = 'AWS/EC2') {
+function getAwsClients() {
+  const region = process.env.AWS_REGION?.trim() || 'ap-southeast-2';
+  if (!ec2Client || !cwClient || cachedRegion !== region) {
+    cachedRegion = region;
+    ec2Client = new EC2Client({ region });
+    cwClient = new CloudWatchClient({ region });
+  }
+  return { ec2Client, cwClient, region };
+}
+
+async function getInstanceCpuUtilization(cw, instanceId) {
   const endTime = new Date();
-  const startTime = new Date(endTime.getTime() - 60 * 60 * 1000); // Last 1 hour
+  const startTime = new Date(endTime.getTime() - 30 * 60 * 1000); // Last 30 minutes
 
   const command = new GetMetricStatisticsCommand({
-    Namespace: namespace,
-    MetricName: metricName,
+    Namespace: 'AWS/EC2',
+    MetricName: 'CPUUtilization',
     Dimensions: [{ Name: 'InstanceId', Value: instanceId }],
     StartTime: startTime,
     EndTime: endTime,
-    Period: 3600,
+    Period: 300, // 5-minute aligned period
     Statistics: ['Average'],
   });
 
   try {
-    const response = await cwClient.send(command);
+    const response = await cw.send(command);
     const datapoints = response.Datapoints || [];
-    if (datapoints.length === 0) return 0;
+    if (datapoints.length === 0) return null;
     const latest = datapoints.sort((a, b) => b.Timestamp - a.Timestamp)[0];
-    return Math.round(latest.Average || 0);
-  } catch {
-    return 0;
+    if (typeof latest.Average !== 'number' || Number.isNaN(latest.Average)) return null;
+    return Math.max(0, Math.min(100, Math.round(latest.Average)));
+  } catch (error) {
+    console.warn(`[AWS] CloudWatch CPU fetch failed for ${instanceId}:`, error.message);
+    return null;
   }
 }
 
 export async function fetchAwsResources() {
   try {
-    const describeCommand = new DescribeInstancesCommand({
-      Filters: [{ Name: 'instance-state-name', Values: ['running', 'stopped'] }],
-    });
+    const { ec2Client: ec2, cwClient: cw, region } = getAwsClients();
+    const rawInstances = [];
+    let nextToken;
 
-    const response = await ec2Client.send(describeCommand);
-    const instances = [];
+    do {
+      const describeCommand = new DescribeInstancesCommand({
+        Filters: [{ Name: 'instance-state-name', Values: ['running', 'stopped'] }],
+        NextToken: nextToken,
+      });
+      const response = await ec2.send(describeCommand);
+      for (const reservation of response.Reservations || []) {
+        for (const instance of reservation.Instances || []) {
+          rawInstances.push(instance);
+        }
+      }
+      nextToken = response.NextToken;
+    } while (nextToken);
 
-    for (const reservation of response.Reservations || []) {
-      for (const instance of reservation.Instances || []) {
+    const instances = await Promise.all(
+      rawInstances.map(async (instance) => {
         const nameTag = instance.Tags?.find((t) => t.Key === 'Name');
         const instanceId = instance.InstanceId;
         const instanceName = nameTag?.Value || instanceId;
         const instanceType = instance.InstanceType || 't2.micro';
         const az = instance.Placement?.AvailabilityZone || region;
+        const state = instance.State?.Name || 'unknown';
 
-        // Fetch real CloudWatch metrics
-        const cpu = await getInstanceMetric(instanceId, 'CPUUtilization');
-        const networkIn = await getInstanceMetric(instanceId, 'NetworkIn');
+        if (state === 'stopped') {
+          return {
+            id: instanceId,
+            name: instanceName,
+            provider: 'AWS',
+            service: `EC2 (${instanceType})`,
+            region: az,
+            cpu: 0,
+            memory: 0,
+            dailyCost: 0,
+            status: 'idle',
+          };
+        }
 
-        // Estimate memory (CloudWatch needs agent; default to simulated value)
+        const cpuMetric = await getInstanceCpuUtilization(cw, instanceId);
+        const cpu = cpuMetric ?? 0;
         const memory = cpu > 0 ? Math.min(95, cpu + Math.round(Math.random() * 15 + 10)) : 0;
 
-        const state = instance.State?.Name || 'unknown';
         let status = 'healthy';
-        if (state === 'stopped' || cpu <= 5) status = 'idle';
-        else if (cpu >= 85) status = 'warning';
+        if (cpuMetric !== null) {
+          if (cpu <= 5) status = 'idle';
+          else if (cpu >= 85) status = 'warning';
+        }
 
-        // Cost estimate: t2.micro = ~$0.014/hr, t3.medium = ~$0.052/hr etc.
-        const hourlyRates = {
-          't2.micro': 0.014,
-          't2.small': 0.028,
-          't2.medium': 0.056,
-          't3.micro': 0.012,
-          't3.small': 0.026,
-          't3.medium': 0.052,
-          't3.large': 0.104,
-        };
-        const dailyCost = Number(((hourlyRates[instanceType] || 0.05) * 24).toFixed(2));
+        const dailyCost = Number(((HOURLY_RATES[instanceType] || 0.05) * 24).toFixed(2));
 
-        instances.push({
+        return {
           id: instanceId,
           name: instanceName,
           provider: 'AWS',
@@ -85,15 +120,14 @@ export async function fetchAwsResources() {
           memory,
           dailyCost,
           status,
-          networkIn: Math.round(networkIn / 1024), // bytes -> KB
-        });
-      }
-    }
+        };
+      })
+    );
 
     console.log(`[AWS] Fetched ${instances.length} real EC2 instances from ${region}.`);
     return instances;
   } catch (error) {
-    console.warn('[AWS] CloudWatch fetch failed, using simulated data:', error.message);
-    return null; // null = fallback to mock
+    console.warn('[AWS] EC2/CloudWatch fetch failed, falling back to simulated data:', error.message);
+    return null; // null = unreachable -> collector falls back to mock
   }
 }

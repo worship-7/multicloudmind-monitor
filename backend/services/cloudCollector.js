@@ -137,7 +137,7 @@ const DEFAULT_ANOMALIES = [
 function buildRecommendations(resources) {
   const recs = [];
   for (const r of resources) {
-    if (r.status === 'idle') {
+    if (r.status === 'idle' && r.dailyCost > 0) {
       const monthlySavings = Math.round(r.dailyCost * 30 * 0.65);
       recs.push({
         id: `rec-${r.id}`,
@@ -159,15 +159,15 @@ function buildRecommendations(resources) {
 export async function collectAndNormalizeCloudData() {
   const useMock = process.env.USE_MOCK_CLOUD !== 'false';
 
-  // ---- AWS: Try real CloudWatch first, fallback to mock ----
+  // ---- AWS: Use real CloudWatch/EC2 when live mode is enabled; fallback only if unreachable (null) ----
   let awsResources = [];
   if (!useMock) {
     const realAws = await fetchAwsResources();
-    if (realAws && realAws.length > 0) {
-      awsResources = realAws; // Already normalized by awsService
+    if (realAws !== null) {
+      awsResources = realAws; // Preserve empty [] if AWS account genuinely has 0 instances
       console.log(`[Collector] Using REAL AWS data: ${awsResources.length} instances`);
     } else {
-      console.log('[Collector] No real AWS instances found, using mock AWS data.');
+      console.log('[Collector] AWS unreachable, using mock AWS data.');
       awsResources = getRawAwsPayloads().map((item) => normalizeCloudPayload('AWS', item));
     }
   } else {

@@ -32,7 +32,7 @@ export async function connectDatabase() {
   const mongoUri = process.env.MONGO_URI?.trim();
   if (mongoUri) {
     try {
-      await mongoose.connect(mongoUri);
+      await mongoose.connect(mongoUri, { serverSelectionTimeoutMS: 5000 });
       dbMode = 'mongodb';
       console.log('[DB] Connected to MongoDB successfully.');
       return dbMode;
