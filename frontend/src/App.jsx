@@ -98,16 +98,22 @@ export default function App() {
         </nav>
 
         <div className="sidebar-footer">
-          <div className={`connection-box ${dashboard.mode}`}>
+          <div className={`connection-box ${loading && dashboard.resources.length === 0 ? 'live' : dashboard.mode}`}>
             <Activity size={15} />
             <div>
               <strong>
-                {dashboard.mode === 'live' ? 'Live Backend Connected' : 'Demo Mode (Mock Data)'}
+                {loading && dashboard.resources.length === 0
+                  ? 'Connecting to Cloud API...'
+                  : dashboard.mode === 'live'
+                    ? 'Live Backend Connected'
+                    : 'Demo Mode (Mock Data)'}
               </strong>
               <p>
-                {dashboard.mode === 'live'
-                  ? 'Streaming live API data'
-                  : 'Backend unreachable — showing demo data'}
+                {loading && dashboard.resources.length === 0
+                  ? 'Waking backend & syncing AWS'
+                  : dashboard.mode === 'live'
+                    ? 'Streaming live AWS + cloud data'
+                    : 'Backend unreachable — showing demo data'}
               </p>
             </div>
           </div>

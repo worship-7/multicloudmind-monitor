@@ -9,9 +9,12 @@ import {
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:5000/api';
 
+const isLocalApi =
+  API_BASE_URL.includes('localhost') || API_BASE_URL.includes('127.0.0.1');
+
 const apiClient = axios.create({
   baseURL: API_BASE_URL,
-  timeout: 2500,
+  timeout: isLocalApi ? 2500 : 45000,
 });
 
 /**

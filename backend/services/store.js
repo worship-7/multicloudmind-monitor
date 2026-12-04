@@ -270,6 +270,16 @@ export async function getRecommendations(provider = 'ALL') {
   return filterProvider(memoryStore.recommendations, provider);
 }
 
+export function saveAwsUtilizationHistory(awsHistoryByDay) {
+  if (!awsHistoryByDay || typeof awsHistoryByDay !== 'object') return;
+  memoryStore.utilizationSeries = memoryStore.utilizationSeries.map((point) => {
+    const liveAwsVal = awsHistoryByDay[point.label];
+    return typeof liveAwsVal === 'number' && Number.isFinite(liveAwsVal)
+      ? { ...point, AWS: liveAwsVal }
+      : point;
+  });
+}
+
 export function getUtilizationSeries(range = '7D') {
   const multiplier = range === '24H' ? 0.94 : range === '30D' ? 1.07 : 1;
   return memoryStore.utilizationSeries.map((point) => ({

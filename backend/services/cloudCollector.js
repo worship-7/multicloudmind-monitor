@@ -1,6 +1,11 @@
-import { fetchAwsResources } from './awsService.js';
+import { fetchAwsResources, fetchAwsUtilizationHistory } from './awsService.js';
 import { normalizeCloudPayload } from './cloudNormalizer.js';
-import { saveAnomalies, saveRecommendations, saveResources } from './store.js';
+import {
+  saveAnomalies,
+  saveAwsUtilizationHistory,
+  saveRecommendations,
+  saveResources,
+} from './store.js';
 
 function jitter(base, variance, min = 0, max = 98) {
   const delta = Math.round((Math.random() - 0.5) * 2 * variance);
@@ -103,7 +108,7 @@ function getRawGcpPayloads() {
   ];
 }
 
-const DEFAULT_ANOMALIES = [
+const SIMULATED_MULTI_CLOUD_ANOMALIES = [
   {
     id: 'anom-1',
     provider: 'GCP',
@@ -112,15 +117,6 @@ const DEFAULT_ANOMALIES = [
     detail:
       'CPU jumped above 90% baseline; daily spend +42% above moving average threshold.',
     severity: 'high',
-    time: 'Live Check',
-  },
-  {
-    id: 'anom-2',
-    provider: 'AWS',
-    resource: 'orders-postgres-main',
-    title: 'High IOPS & Memory Saturation Warning',
-    detail: 'Memory usage crossed 84% with sustained query queue growth.',
-    severity: 'medium',
     time: 'Live Check',
   },
   {
@@ -133,6 +129,80 @@ const DEFAULT_ANOMALIES = [
     time: '4 hrs ago',
   },
 ];
+
+const MOCK_AWS_ANOMALY = {
+  id: 'anom-2',
+  provider: 'AWS',
+  resource: 'orders-postgres-main',
+  title: 'High IOPS & Memory Saturation Warning',
+  detail: 'Memory usage crossed 84% with sustained query queue growth.',
+  severity: 'medium',
+  time: 'Live Check',
+};
+
+function buildLiveAwsAnomalies(awsResources) {
+  const alerts = [];
+
+  for (const res of awsResources) {
+    if (res.status === 'warning') {
+      alerts.push({
+        id: `anom-aws-${res.id}`,
+        provider: 'AWS',
+        resource: res.name,
+        title:
+          res.resourceKind === 'lambda'
+            ? 'Lambda Function Invocation Errors Detected'
+            : `High CPU Saturation on ${res.service}`,
+        detail:
+          res.resourceKind === 'lambda'
+            ? `CloudWatch recorded invocation errors on ${res.name} in ${res.region}.`
+            : `CloudWatch CPU utilization reached ${res.cpu}% on ${res.name} (${res.region}).`,
+        severity: 'high',
+        time: 'Live AWS Check',
+      });
+    } else if (res.resourceKind === 'ebs' && res.status === 'idle') {
+      alerts.push({
+        id: `anom-aws-${res.id}`,
+        provider: 'AWS',
+        resource: res.name,
+        title: 'Unattached EBS Storage Volume Detected',
+        detail: `${res.service} in ${res.region} is unattached (available) and incurring $${res.dailyCost.toFixed(2)}/day idle spend.`,
+        severity: 'medium',
+        time: 'Live AWS Check',
+      });
+    } else if ((res.resourceKind === 'ec2' || res.resourceKind === 'rds') && res.status === 'idle' && res.dailyCost > 0) {
+      alerts.push({
+        id: `anom-aws-${res.id}`,
+        provider: 'AWS',
+        resource: res.name,
+        title: `Low CPU Utilization on Active ${res.resourceKind.toUpperCase()}`,
+        detail: `${res.name} averaged ${res.cpu}% CPU while accruing $${res.dailyCost.toFixed(2)}/day compute spend.`,
+        severity: 'medium',
+        time: 'Live AWS Check',
+      });
+    }
+  }
+
+  if (alerts.length === 0 && awsResources.length > 0) {
+    const servicesSummary = [...new Set(awsResources.map((r) => r.resourceKind?.toUpperCase() || 'AWS'))].join(', ');
+    alerts.push({
+      id: 'anom-aws-baseline',
+      provider: 'AWS',
+      resource: `${awsResources.length} Live AWS Resources`,
+      title: 'Live AWS CloudWatch Telemetry Healthy',
+      detail: `Actively monitoring ${awsResources.length} live AWS resource(s) (${servicesSummary}) with zero critical threshold breaches.`,
+      severity: 'low',
+      time: 'Live AWS Check',
+    });
+  }
+
+  return alerts;
+}
+
+function stripInternalFields(resource) {
+  const { resourceKind, awsState, ...clean } = resource;
+  return clean;
+}
 
 function buildRecommendations(resources) {
   const recs = [];
@@ -159,31 +229,43 @@ function buildRecommendations(resources) {
 export async function collectAndNormalizeCloudData() {
   const useMock = process.env.USE_MOCK_CLOUD !== 'false';
 
-  // ---- AWS: Use real CloudWatch/EC2 when live mode is enabled; fallback only if unreachable (null) ----
   let awsResources = [];
+  let awsAnomalies = [];
+
   if (!useMock) {
     const realAws = await fetchAwsResources();
     if (realAws !== null) {
-      awsResources = realAws; // Preserve empty [] if AWS account genuinely has 0 instances
-      console.log(`[Collector] Using REAL AWS data: ${awsResources.length} instances`);
+      awsAnomalies = buildLiveAwsAnomalies(realAws);
+      const ec2Ids = realAws.filter((r) => r.resourceKind === 'ec2' && r.awsState === 'running').map((r) => r.id);
+      const awsHistory = await fetchAwsUtilizationHistory(ec2Ids);
+      if (awsHistory) {
+        saveAwsUtilizationHistory(awsHistory);
+      }
+      awsResources = realAws.map(stripInternalFields);
+      console.log(`[Collector] Using REAL AWS data: ${awsResources.length} resources`);
     } else {
       console.log('[Collector] AWS unreachable, using mock AWS data.');
       awsResources = getRawAwsPayloads().map((item) => normalizeCloudPayload('AWS', item));
+      awsAnomalies = [MOCK_AWS_ANOMALY];
     }
   } else {
     awsResources = getRawAwsPayloads().map((item) => normalizeCloudPayload('AWS', item));
+    awsAnomalies = [MOCK_AWS_ANOMALY];
   }
 
+  // Keep Azure and GCP simulated per project presentation design
   const azureResources = getRawAzurePayloads().map((item) => normalizeCloudPayload('Azure', item));
   const gcpResources = getRawGcpPayloads().map((item) => normalizeCloudPayload('GCP', item));
 
   const normalized = [...awsResources, ...azureResources, ...gcpResources];
-
+  const anomalies = [...awsAnomalies, ...SIMULATED_MULTI_CLOUD_ANOMALIES];
   const recommendations = buildRecommendations(normalized);
 
-  await saveResources(normalized);
-  await saveAnomalies(DEFAULT_ANOMALIES);
-  await saveRecommendations(recommendations);
+  await Promise.all([
+    saveResources(normalized),
+    saveAnomalies(anomalies),
+    saveRecommendations(recommendations),
+  ]);
 
   return normalized;
 }
